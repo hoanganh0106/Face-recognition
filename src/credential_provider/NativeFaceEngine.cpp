@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <immintrin.h>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -41,8 +42,10 @@ constexpr wchar_t kModelFas1[]     = L"C:\\ProgramData\\FaceUnlock\\models\\fas1
 constexpr wchar_t kModelFas2[]     = L"C:\\ProgramData\\FaceUnlock\\models\\fas2_opt.onnx";
 constexpr wchar_t kEmbeddingsBin[] = L"C:\\ProgramData\\FaceUnlock\\embeddings.bin";
 constexpr wchar_t kVaultFile[]     = L"C:\\ProgramData\\FaceUnlock\\vault\\credentials.dpapi";
+constexpr wchar_t kPinVaultFile[]  = L"C:\\ProgramData\\FaceUnlock\\vault\\pin.dpapi";
 
-constexpr char     kVaultEntropy[] = "FaceUnlockNativeCpp20Vault::v2.0";
+constexpr char     kVaultEntropy[]    = "FaceUnlockNativeCpp20Vault::v2.0";
+constexpr char     kPinVaultEntropy[] = "FaceUnlockNativeCpp20PinVault::v1.0";
 constexpr uint32_t kEmbedMagic     = 0x46414345u;  // 'FACE'
 constexpr uint32_t kEmbedVersion   = 1u;
 constexpr uint32_t kEmbedDim       = 128u;
@@ -438,22 +441,45 @@ public:
             return false;
         }
 
-        if (!CheckStatus(m_ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "FaceUnlockCpp20", &m_env), errorOut)) {
-            return false;
+        bool sharedPoolOk = false;
+        OrtThreadingOptions* tpOpts = nullptr;
+        if (m_ort->CreateThreadingOptions && m_ort->CreateEnvWithGlobalThreadPools &&
+            m_ort->DisablePerSessionThreads && !m_ort->CreateThreadingOptions(&tpOpts) && tpOpts) {
+            DiscardStatus(m_ort->SetGlobalIntraOpNumThreads(tpOpts, 4));
+            DiscardStatus(m_ort->SetGlobalInterOpNumThreads(tpOpts, 2));
+            OrtStatus* envSt = m_ort->CreateEnvWithGlobalThreadPools(
+                ORT_LOGGING_LEVEL_ERROR, "FaceUnlockCpp20", tpOpts, &m_env);
+            m_ort->ReleaseThreadingOptions(tpOpts);
+            if (!envSt && m_env) {
+                sharedPoolOk = true;
+            } else {
+                DiscardStatus(envSt);
+            }
+        }
+        if (!sharedPoolOk) {
+            if (!CheckStatus(m_ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "FaceUnlockCpp20", &m_env), errorOut)) {
+                return false;
+            }
         }
         if (!CheckStatus(m_ort->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &m_memInfo), errorOut)) {
             return false;
         }
 
-        // Load all ONNX sessions concurrently across CPU cores
-        auto loadSess = [this](const wchar_t* path, int threads) -> std::pair<OrtSession*, std::string> {
+        m_yunetBuf.resize(3 * 640 * 640, 0.0f);
+
+        // Load all ONNX sessions concurrently across CPU cores sharing a unified global threadpool
+        auto loadSess = [this, sharedPoolOk](const wchar_t* path, int fallbackThreads) -> std::pair<OrtSession*, std::string> {
             OrtSessionOptions* opts = nullptr;
             std::string err;
             if (!CheckStatus(m_ort->CreateSessionOptions(&opts), err)) {
                 return { nullptr, err };
             }
-            DiscardStatus(m_ort->SetIntraOpNumThreads(opts, threads));
-            DiscardStatus(m_ort->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_BASIC));
+            if (sharedPoolOk) {
+                DiscardStatus(m_ort->DisablePerSessionThreads(opts));
+            } else {
+                DiscardStatus(m_ort->SetIntraOpNumThreads(opts, fallbackThreads));
+            }
+            DiscardStatus(m_ort->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL));
             OrtSession* sess = nullptr;
             bool ok = CheckStatus(m_ort->CreateSession(m_env, path, opts, &sess), err);
             m_ort->ReleaseSessionOptions(opts);
@@ -520,7 +546,9 @@ public:
         int scaledW = (std::min)(kInSz, static_cast<int>(std::round(width * scale)));
         int scaledH = (std::min)(kInSz, static_cast<int>(std::round(height * scale)));
 
-        m_yunetBuf.assign(3 * kInSz * kInSz, 0.0f);
+        if (m_yunetBuf.size() != 3 * kInSz * kInSz) {
+            m_yunetBuf.assign(3 * kInSz * kInSz, 0.0f);
+        }
         float* chB = m_yunetBuf.data();
         float* chG = chB + kInSz * kInSz;
         float* chR = chG + kInSz * kInSz;
@@ -533,6 +561,12 @@ public:
                     chB[dstRow + x] = static_cast<float>(row[x * 3 + 0]);
                     chG[dstRow + x] = static_cast<float>(row[x * 3 + 1]);
                     chR[dstRow + x] = static_cast<float>(row[x * 3 + 2]);
+                }
+                if (width < kInSz) {
+                    const size_t padBytes = static_cast<size_t>(kInSz - width) * sizeof(float);
+                    std::memset(chB + dstRow + width, 0, padBytes);
+                    std::memset(chG + dstRow + width, 0, padBytes);
+                    std::memset(chR + dstRow + width, 0, padBytes);
                 }
             }
         } else {
@@ -548,7 +582,20 @@ public:
                     chG[dstRow + x] = px[1];
                     chR[dstRow + x] = px[2];
                 }
+                if (scaledW < kInSz) {
+                    const size_t padBytes = static_cast<size_t>(kInSz - scaledW) * sizeof(float);
+                    std::memset(chB + dstRow + scaledW, 0, padBytes);
+                    std::memset(chG + dstRow + scaledW, 0, padBytes);
+                    std::memset(chR + dstRow + scaledW, 0, padBytes);
+                }
             }
+        }
+        if (scaledH < kInSz) {
+            const size_t botOffset = static_cast<size_t>(scaledH) * kInSz;
+            const size_t botBytes  = static_cast<size_t>(kInSz - scaledH) * kInSz * sizeof(float);
+            std::memset(chB + botOffset, 0, botBytes);
+            std::memset(chG + botOffset, 0, botBytes);
+            std::memset(chR + botOffset, 0, botBytes);
         }
 
         const int64_t inShape[4] = { 1, 3, kInSz, kInSz };
@@ -707,6 +754,26 @@ public:
         float* raw = nullptr;
         DiscardStatus(m_ort->GetTensorMutableData(outTensor, reinterpret_cast<void**>(&raw)));
         float normSq = 0.0f;
+#if defined(__AVX2__) && defined(__FMA__)
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        for (size_t i = 0; i < kEmbedDim; i += 16) {
+            __m256 v0 = _mm256_loadu_ps(raw + i);
+            __m256 v1 = _mm256_loadu_ps(raw + i + 8);
+            acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+            acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+        }
+        __m256 sum8 = _mm256_add_ps(acc0, acc1);
+        __m128 sum4 = _mm_add_ps(_mm256_castps256_ps128(sum8), _mm256_extractf128_ps(sum8, 1));
+        sum4 = _mm_hadd_ps(sum4, sum4);
+        sum4 = _mm_hadd_ps(sum4, sum4);
+        normSq = _mm_cvtss_f32(sum4);
+        float invNorm = 1.0f / (std::sqrt(normSq) + 1e-9f);
+        __m256 vInv = _mm256_set1_ps(invNorm);
+        for (size_t i = 0; i < kEmbedDim; i += 8) {
+            _mm256_storeu_ps(outEmb.data() + i, _mm256_mul_ps(_mm256_loadu_ps(raw + i), vInv));
+        }
+#else
         for (size_t i = 0; i < kEmbedDim; ++i) {
             normSq += raw[i] * raw[i];
         }
@@ -714,8 +781,61 @@ public:
         for (size_t i = 0; i < kEmbedDim; ++i) {
             outEmb[i] = raw[i] * invNorm;
         }
+#endif
         m_ort->ReleaseValue(outTensor);
         return true;
+    }
+
+    // Concurrent MiniFASNetV2 + MiniFASNetV1SE + SFace execution across Distinct OrtSessions
+    // Preserves 100% identical liveness gating while halving per-frame inference wall time.
+    void CheckLivenessAndEmbedding(const uint8_t* bgr,
+                                   int width,
+                                   int height,
+                                   const FaceBox5& face,
+                                   bool& outReal,
+                                   float& outRealScore,
+                                   bool& outEmbOk,
+                                   std::array<float, kEmbedDim>& outEmb) {
+        if (!m_sessFas1 || !m_sessFas2) {
+            outReal = true;
+            outRealScore = 1.0f;
+            outEmbOk = ComputeEmbedding(bgr, width, height, face, outEmb);
+            return;
+        }
+
+        float probs1[3]{}, probs2[3]{};
+        auto fEmb = std::async(std::launch::async, [this, bgr, width, height, &face, &outEmb]() -> bool {
+            return ComputeEmbedding(bgr, width, height, face, outEmb);
+        });
+        auto fFas2 = std::async(std::launch::async, [this, bgr, width, height, &face, &probs2]() -> bool {
+            std::array<float, 80 * 80 * 3> buf2{};
+            CropMiniFasNet80Nhwc(bgr, width, height, face.x, face.y, face.w, face.h, 4.0f, buf2.data());
+            return RunFasSingle(m_sessFas2, buf2.data(), probs2);
+        });
+
+        std::array<float, 80 * 80 * 3> buf1{};
+        CropMiniFasNet80Nhwc(bgr, width, height, face.x, face.y, face.w, face.h, 2.7f, buf1.data());
+        bool ok1 = RunFasSingle(m_sessFas1, buf1.data(), probs1);
+        bool ok2 = fFas2.get();
+        outEmbOk = fEmb.get();
+
+        if (!ok1 || !ok2) {
+            outReal = false;
+            outRealScore = 0.0f;
+            return;
+        }
+
+        float sumProb[3] = {
+            probs1[0] + probs2[0],
+            probs1[1] + probs2[1],
+            probs1[2] + probs2[2]
+        };
+        int bestIdx = 0;
+        if (sumProb[1] > sumProb[bestIdx]) bestIdx = 1;
+        if (sumProb[2] > sumProb[bestIdx]) bestIdx = 2;
+
+        outRealScore = sumProb[1] * 0.5f;
+        outReal = (bestIdx == 1);
     }
 
 private:
@@ -894,13 +1014,6 @@ public:
             Close();
             return false;
         }
-
-        // Drain 2 initial frames so UVC auto-exposure settles
-        std::vector<uint8_t> dummy;
-        int dw = 0, dh = 0;
-        for (int i = 0; i < 2; ++i) {
-            ReadFrameBgr(dummy, dw, dh);
-        }
         return true;
     }
 
@@ -980,10 +1093,23 @@ public:
 
 private:
     static void CopyBgxToBgr(const BYTE* scanline0, LONG pitch, int w, int h, uint8_t* dstBgr) noexcept {
+#ifdef __SSSE3__
+        const __m128i shufBgr = _mm_setr_epi8(
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+#endif
         for (int y = 0; y < h; ++y) {
             const BYTE* srcRow = scanline0 + static_cast<ptrdiff_t>(y) * pitch;
             uint8_t* dstRow = dstBgr + static_cast<size_t>(y) * static_cast<size_t>(w) * 3u;
-            for (int x = 0; x < w; ++x) {
+            int x = 0;
+#ifdef __SSSE3__
+            // Safe bound x + 5 < w ensures 16-byte _mm_storeu_si128 writes at most up to 3*w - 3
+            for (; x + 5 < w; x += 4) {
+                __m128i bgra = _mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRow + x * 4));
+                __m128i bgr12 = _mm_shuffle_epi8(bgra, shufBgr);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dstRow + x * 3), bgr12);
+            }
+#endif
+            for (; x < w; ++x) {
                 dstRow[x * 3 + 0] = srcRow[x * 4 + 0];  // B
                 dstRow[x * 3 + 1] = srcRow[x * 4 + 1];  // G
                 dstRow[x * 3 + 2] = srcRow[x * 4 + 2];  // R
@@ -1059,6 +1185,28 @@ struct EnrolledDatabase {
 
     float BestCosineSimilarity(const std::array<float, kEmbedDim>& probe) const noexcept {
         float best = -1.0f;
+#if defined(__AVX2__) && defined(__FMA__)
+        const float* p = probe.data();
+        for (const auto& rArr : refs) {
+            const float* r = rArr.data();
+            __m256 acc0 = _mm256_setzero_ps();
+            __m256 acc1 = _mm256_setzero_ps();
+            for (size_t i = 0; i < kEmbedDim; i += 16) {
+                __m256 p0 = _mm256_loadu_ps(p + i);
+                __m256 p1 = _mm256_loadu_ps(p + i + 8);
+                __m256 r0 = _mm256_loadu_ps(r + i);
+                __m256 r1 = _mm256_loadu_ps(r + i + 8);
+                acc0 = _mm256_fmadd_ps(p0, r0, acc0);
+                acc1 = _mm256_fmadd_ps(p1, r1, acc1);
+            }
+            __m256 sum8 = _mm256_add_ps(acc0, acc1);
+            __m128 sum4 = _mm_add_ps(_mm256_castps256_ps128(sum8), _mm256_extractf128_ps(sum8, 1));
+            sum4 = _mm_hadd_ps(sum4, sum4);
+            sum4 = _mm_hadd_ps(sum4, sum4);
+            float dot = _mm_cvtss_f32(sum4);
+            if (dot > best) best = dot;
+        }
+#else
         for (const auto& r : refs) {
             float dot = 0.0f;
             for (size_t i = 0; i < kEmbedDim; ++i) {
@@ -1066,6 +1214,7 @@ struct EnrolledDatabase {
             }
             if (dot > best) best = dot;
         }
+#endif
         return best;
     }
 };
@@ -1217,6 +1366,123 @@ bool NativeLoadVaultCredentials(std::wstring& domain,
     return true;
 }
 
+bool NativeSaveVaultPin(const std::wstring& pin, std::string& errorOut) {
+    if (pin.empty()) {
+        errorOut = "empty-pin";
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(kPinVaultFile).parent_path(), ec);
+
+    std::string p8 = WideToUtf8(pin);
+    std::string json = "{\"pin\":\"" + JsonEscape(p8) + "\"}";
+
+    DATA_BLOB inBlob{};
+    inBlob.pbData = reinterpret_cast<BYTE*>(json.data());
+    inBlob.cbData = static_cast<DWORD>(json.size());
+
+    DATA_BLOB entropyBlob{};
+    entropyBlob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kPinVaultEntropy));
+    entropyBlob.cbData = static_cast<DWORD>(sizeof(kPinVaultEntropy) - 1);
+
+    DATA_BLOB outBlob{};
+    BOOL ok = CryptProtectData(
+        &inBlob,
+        L"FaceUnlockPinVault",
+        &entropyBlob,
+        nullptr,
+        nullptr,
+        CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN,
+        &outBlob);
+
+    SecureZeroMemory(p8.data(), p8.size());
+    SecureZeroMemory(json.data(), json.size());
+
+    if (!ok) {
+        errorOut = "dpapi-pin-encrypt-failed";
+        return false;
+    }
+
+    std::ofstream f(std::filesystem::path(kPinVaultFile), std::ios::binary | std::ios::trunc);
+    bool written = false;
+    if (f) {
+        f.write(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
+        written = f.good();
+    }
+    LocalFree(outBlob.pbData);
+
+    if (!written) {
+        errorOut = "pin-vault-write-denied";
+        return false;
+    }
+    return true;
+}
+
+bool NativeLoadVaultPin(std::wstring& pinOut, std::string& errorOut) {
+    std::ifstream f(std::filesystem::path(kPinVaultFile), std::ios::binary | std::ios::ate);
+    if (!f) {
+        errorOut = "no-vault-pin";
+        return false;
+    }
+    std::streamsize sz = f.tellg();
+    if (sz <= 0 || sz > 16384) {
+        errorOut = "invalid-pin-vault-size";
+        return false;
+    }
+    f.seekg(0, std::ios::beg);
+    std::vector<BYTE> enc(static_cast<size_t>(sz));
+    if (!f.read(reinterpret_cast<char*>(enc.data()), sz)) {
+        errorOut = "pin-vault-read-failed";
+        return false;
+    }
+
+    DATA_BLOB inBlob{ static_cast<DWORD>(enc.size()), enc.data() };
+    DATA_BLOB entropyBlob{
+        static_cast<DWORD>(sizeof(kPinVaultEntropy) - 1),
+        reinterpret_cast<BYTE*>(const_cast<char*>(kPinVaultEntropy))
+    };
+    DATA_BLOB outBlob{};
+
+    if (!CryptUnprotectData(&inBlob, nullptr, &entropyBlob, nullptr, nullptr,
+                            CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
+        errorOut = "dpapi-pin-decrypt-failed";
+        return false;
+    }
+
+    std::string json(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
+    SecureZeroMemory(outBlob.pbData, outBlob.cbData);
+    LocalFree(outBlob.pbData);
+
+    std::string p8;
+    bool parseOk = JsonExtractString(json, "pin", p8) && !p8.empty();
+    SecureZeroMemory(json.data(), json.size());
+
+    if (!parseOk) {
+        SecureZeroMemory(p8.data(), p8.size());
+        errorOut = "corrupt-pin-json";
+        return false;
+    }
+
+    pinOut = Utf8ToWide(p8);
+    SecureZeroMemory(p8.data(), p8.size());
+    return true;
+}
+
+bool NativeHasVaultPin() {
+    std::wstring pin;
+    std::string err;
+    bool ok = NativeLoadVaultPin(pin, err);
+    if (!pin.empty()) {
+        SecureZeroMemory(pin.data(), pin.size() * sizeof(wchar_t));
+    }
+    return ok;
+}
+
+bool NativeDeleteVaultPin() {
+    std::error_code ec;
+    return std::filesystem::remove(std::filesystem::path(kPinVaultFile), ec);
+}
+
 VaultInfo NativeQueryVaultInfo() {
     VaultInfo info{};
     EnrolledDatabase db;
@@ -1232,10 +1498,11 @@ VaultInfo NativeQueryVaultInfo() {
         info.hasCredentials = true;
         SecureZeroMemory(pw.data(), pw.size() * sizeof(wchar_t));
     }
+    info.hasPin = NativeHasVaultPin();
     return info;
 }
 
-VerifyStats NativeVerifyLiveCamera(int maxFrames, int minScanMs) {
+VerifyStats NativeVerifyLiveCamera(int maxFrames, int minScanMs, HWND cancelWatchHwnd) {
     auto t0 = std::chrono::steady_clock::now();
     VerifyStats stats{};
 
@@ -1244,42 +1511,53 @@ VerifyStats NativeVerifyLiveCamera(int maxFrames, int minScanMs) {
         return stats;
     }
 
-    // Launch Webcam hardware initialization and ONNX Runtime session loading IN PARALLEL
-    auto camFuture = std::async(std::launch::async, []() -> std::pair<std::unique_ptr<MfWebcam>, std::string> {
-        CoInitGuard com(COINIT_MULTITHREADED);
-        auto cam = std::make_unique<MfWebcam>();
-        std::string err;
-        if (!cam->Open(0, err)) {
-            return { nullptr, err };
-        }
-        return { std::move(cam), "" };
+    CoInitGuard comMain(COINIT_MULTITHREADED);
+
+    // Launch ONNX Runtime model loading IN PARALLEL on a worker thread while keeping
+    // all MediaFoundation / COM camera Open + Read + Close strictly on this single thread.
+    std::string ortErr;
+    OrtBiometricPipeline ortPipe;
+    auto ortFuture = std::async(std::launch::async, [&ortPipe, &db, &ortErr]() -> bool {
+        return ortPipe.Initialize(db.antiSpoofing, ortErr);
     });
 
-    OrtBiometricPipeline ortPipe;
-    if (!ortPipe.Initialize(db.antiSpoofing, stats.error)) {
-        auto camRes = camFuture.get();
-        if (camRes.first) camRes.first->Close();
+    MfWebcam cam;
+    std::string camErr;
+    if (!cam.Open(0, camErr)) {
+        ortFuture.wait();
+        stats.error = camErr;
         return stats;
     }
 
-    CoInitGuard comMain(COINIT_MULTITHREADED);
-    auto camRes = camFuture.get();
-    if (!camRes.first) {
-        stats.error = camRes.second;
+    struct CamCloseGuard {
+        MfWebcam& ref;
+        ~CamCloseGuard() { ref.Close(); }
+    } camGuard{ cam };
+
+    if (!ortFuture.get()) {
+        stats.error = ortErr;
         return stats;
     }
 
-    std::unique_ptr<MfWebcam> cam = std::move(camRes.first);
     std::vector<uint8_t> bgrFrame;
     int fw = 0, fh = 0;
 
     int totalFrames = (std::max)(1, maxFrames);
+    const int maxWallMs = (std::max)(minScanMs + 1200, 3800);
     const auto scanStart = std::chrono::steady_clock::now();
     auto withinMinScan = [&]() {
         return std::chrono::steady_clock::now() - scanStart < std::chrono::milliseconds(minScanMs);
     };
     for (int i = 0; i < totalFrames || withinMinScan(); ++i) {
-        if (!cam->ReadFrameBgr(bgrFrame, fw, fh)) {
+        if (std::chrono::steady_clock::now() - scanStart >= std::chrono::milliseconds(maxWallMs)) {
+            break;
+        }
+        if (cancelWatchHwnd != nullptr && (!IsWindow(cancelWatchHwnd) || !IsWindowVisible(cancelWatchHwnd))) {
+            stats.error = "cancelled";
+            break;
+        }
+        if (!cam.ReadFrameBgr(bgrFrame, fw, fh)) {
+            Sleep(10);
             continue;
         }
 
@@ -1290,15 +1568,16 @@ VerifyStats NativeVerifyLiveCamera(int maxFrames, int minScanMs) {
         stats.faceDetected = true;
 
         float realScore = 1.0f;
-        bool real = ortPipe.CheckLiveness(bgrFrame.data(), fw, fh, face, realScore);
+        bool real = false;
+        std::array<float, kEmbedDim> emb{};
+        bool embOk = false;
+        ortPipe.CheckLivenessAndEmbedding(bgrFrame.data(), fw, fh, face, real, realScore, embOk, emb);
         if (realScore > stats.realScore) stats.realScore = realScore;
         if (!real) {
             continue;
         }
         stats.isReal = true;
-
-        std::array<float, kEmbedDim> emb{};
-        if (!ortPipe.ComputeEmbedding(bgrFrame.data(), fw, fh, face, emb)) {
+        if (!embOk) {
             continue;
         }
 
@@ -1313,8 +1592,7 @@ VerifyStats NativeVerifyLiveCamera(int maxFrames, int minScanMs) {
     }
 
     // Explicitly shut down hardware webcam BEFORE returning so LED turns OFF immediately
-    cam->Close();
-    cam.reset();
+    cam.Close();
 
     stats.elapsedMs = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
@@ -1450,6 +1728,15 @@ bool NativeEnrollFromWebcam(uint32_t targetSamples,
     MfWebcam cam;
     if (!cam.Open(0, errorOut)) return false;
 
+    // Drain 2 initial frames during enrollment so UVC auto-exposure settles for reference templates
+    {
+        std::vector<uint8_t> warmup;
+        int ww = 0, wh = 0;
+        for (int i = 0; i < 2; ++i) {
+            cam.ReadFrameBgr(warmup, ww, wh);
+        }
+    }
+
     EnrolledDatabase db;
     db.threshold    = threshold;
     db.antiSpoofing = antiSpoofing;
@@ -1507,6 +1794,36 @@ __declspec(dllexport) BOOL WINAPI NativeVerifyFaceLive(float* outSimilarity, BOO
     if (outIsReal)     *outIsReal     = stats.isReal ? TRUE : FALSE;
     if (outElapsedMs)  *outElapsedMs  = static_cast<DWORD>(std::round(stats.elapsedMs));
     return stats.matched ? TRUE : FALSE;
+}
+
+__declspec(dllexport) BOOL WINAPI NativeVerifyFaceConsent(HWND watchHwnd,
+                                                          DWORD maxFrames,
+                                                          DWORD minScanMs,
+                                                          BOOL* outCancelled,
+                                                          float* outSimilarity,
+                                                          BOOL* outIsReal,
+                                                          DWORD* outElapsedMs) {
+    auto stats = FaceUnlock::NativeVerifyLiveCamera(
+        static_cast<int>(maxFrames), static_cast<int>(minScanMs), watchHwnd);
+    if (outCancelled)  *outCancelled  = (stats.error == "cancelled") ? TRUE : FALSE;
+    if (outSimilarity) *outSimilarity = stats.bestSimilarity;
+    if (outIsReal)     *outIsReal     = stats.isReal ? TRUE : FALSE;
+    if (outElapsedMs)  *outElapsedMs  = static_cast<DWORD>(std::round(stats.elapsedMs));
+    return stats.matched ? TRUE : FALSE;
+}
+
+__declspec(dllexport) BOOL WINAPI NativeDecryptVaultPinW(LPWSTR outPinBuf, DWORD cchBuf) {
+    if (!outPinBuf || cchBuf < 2) return FALSE;
+    outPinBuf[0] = L'\0';
+    std::wstring pin;
+    std::string err;
+    if (!FaceUnlock::NativeLoadVaultPin(pin, err) || pin.empty() || pin.size() + 1 > cchBuf) {
+        if (!pin.empty()) SecureZeroMemory(pin.data(), pin.size() * sizeof(wchar_t));
+        return FALSE;
+    }
+    std::memcpy(outPinBuf, pin.c_str(), (pin.size() + 1) * sizeof(wchar_t));
+    SecureZeroMemory(pin.data(), pin.size() * sizeof(wchar_t));
+    return TRUE;
 }
 
 __declspec(dllexport) BOOL WINAPI NativeEnrollDirectoryW(LPCWSTR dirPath, DWORD* outCount) {

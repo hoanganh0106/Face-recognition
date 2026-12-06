@@ -93,6 +93,7 @@ private:
     bool m_clickProbePending;
     ULONGLONG m_clickProbeTick;
     ULONGLONG m_lastScanEndTick;
+    ULONGLONG m_lastSuccessSubmitTick;
 
     FaceIdHud m_hud;
 };

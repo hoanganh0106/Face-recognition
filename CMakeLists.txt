@@ -12,6 +12,25 @@ endif()
 
 add_subdirectory(src/credential_provider)
 
+add_executable(FaceIdConsentBroker WIN32
+    src/broker/FaceIdConsentBroker.cpp
+)
+
+target_compile_definitions(FaceIdConsentBroker PRIVATE
+    _WIN32_WINNT=0x0A00
+    NTDDI_VERSION=0x0A000000
+    UNICODE _UNICODE
+    WIN32_LEAN_AND_MEAN
+)
+
+target_link_libraries(FaceIdConsentBroker PRIVATE
+    shell32
+    ole32
+    oleaut32
+    user32
+    psapi
+)
+
 add_executable(FaceIdManager WIN32
     src/manager/FaceIdManager.cpp
     src/credential_provider/FaceIdHud.cpp

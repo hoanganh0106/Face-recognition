@@ -31,6 +31,7 @@ struct VaultInfo {
     float threshold = 0.45f;
     bool antiSpoofing = true;
     bool hasCredentials = false;
+    bool hasPin = false;
     std::wstring username;
     std::wstring domain;
 };
@@ -46,8 +47,9 @@ bool NativeRequestUnlock(std::wstring& username,
 
 // Live webcam verification test without returning plaintext credentials (for Desktop test button).
 // Reads at least maxFrames frames, and keeps reading until minScanMs has passed since the
-// camera opened (first frames after power-on are often still dark), stopping early on a match.
-VerifyStats NativeVerifyLiveCamera(int maxFrames = 6, int minScanMs = 0);
+// camera opened (first frames after power-on are often still dark), stopping early on a match
+// or immediately if cancelWatchHwnd is non-null and no longer visible.
+VerifyStats NativeVerifyLiveCamera(int maxFrames = 6, int minScanMs = 0, HWND cancelWatchHwnd = nullptr);
 
 // Verify a single BGR24 image buffer (width x height, 3 bytes/pixel) against enrolled embeddings.
 VerifyStats NativeVerifyBgrImage(const uint8_t* bgr, int width, int height, bool checkLiveness = true);
@@ -80,12 +82,26 @@ bool NativeLoadVaultCredentials(std::wstring& domain,
                                 std::wstring& password,
                                 std::string& errorOut);
 
+// Machine-scope DPAPI Windows Hello PIN vault (for CredentialUIBroker consent auto-unlock).
+bool NativeSaveVaultPin(const std::wstring& pin, std::string& errorOut);
+bool NativeLoadVaultPin(std::wstring& pinOut, std::string& errorOut);
+bool NativeHasVaultPin();
+bool NativeDeleteVaultPin();
+
 VaultInfo NativeQueryVaultInfo();
 
 }  // namespace FaceUnlock
 
-// Exported C entrypoints for FaceIdManager.exe / diagnostics
+// Exported C entrypoints for FaceIdManager.exe / FaceIdConsentBroker.exe / diagnostics
 extern "C" {
 __declspec(dllexport) BOOL WINAPI NativeVerifyFaceLive(float* outSimilarity, BOOL* outIsReal, DWORD* outElapsedMs);
-__declspec(dllexport) BOOL WINAPI NativeEnrollDirectoryW( LPCWSTR dirPath, DWORD* outCount);
+__declspec(dllexport) BOOL WINAPI NativeVerifyFaceConsent(HWND watchHwnd,
+                                                          DWORD maxFrames,
+                                                          DWORD minScanMs,
+                                                          BOOL* outCancelled,
+                                                          float* outSimilarity,
+                                                          BOOL* outIsReal,
+                                                          DWORD* outElapsedMs);
+__declspec(dllexport) BOOL WINAPI NativeDecryptVaultPinW(LPWSTR outPinBuf, DWORD cchBuf);
+__declspec(dllexport) BOOL WINAPI NativeEnrollDirectoryW(LPCWSTR dirPath, DWORD* outCount);
 }

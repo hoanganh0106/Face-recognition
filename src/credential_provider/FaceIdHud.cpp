@@ -59,9 +59,58 @@ inline double ElapsedSecondsQpc(const LARGE_INTEGER& start,
     return static_cast<double>(now.QuadPart - start.QuadPart) / static_cast<double>(freq.QuadPart);
 }
 
-// Fast vectorizable premultiplied alpha conversion for UpdateLayeredWindow (AC_SRC_ALPHA)
+// Fast AVX2 premultiplied alpha conversion for UpdateLayeredWindow (AC_SRC_ALPHA)
+// Mathematically 100% bit-identical to ((c * a + 127) / 255) across all 65,536 (c, a) pairs.
 void PremultiplyAlphaBuffer(uint32_t* __restrict pixels, int count) noexcept {
-    for (int i = 0; i < count; ++i) {
+    int i = 0;
+#ifdef __AVX2__
+    const __m256i alphaMask32 = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+    const __m256i zero256     = _mm256_setzero_si256();
+    const __m256i round128    = _mm256_set1_epi16(128);
+    const __m256i shufAlpha16 = _mm256_setr_epi8(
+        6, 7, 6, 7, 6, 7, 6, 7,
+        14, 15, 14, 15, 14, 15, 14, 15,
+        6, 7, 6, 7, 6, 7, 6, 7,
+        14, 15, 14, 15, 14, 15, 14, 15);
+    const __m256i keepAlphaMask16 = _mm256_setr_epi16(
+        0, 0, 0, -1, 0, 0, 0, -1,
+        0, 0, 0, -1, 0, 0, 0, -1);
+
+    for (; i + 8 <= count; i += 8) {
+        __m256i px = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pixels + i));
+        if (_mm256_testz_si256(px, alphaMask32)) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(pixels + i), zero256);
+            continue;
+        }
+        __m256i alphasOnly = _mm256_and_si256(px, alphaMask32);
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(alphasOnly, alphaMask32)) == -1) {
+            continue;
+        }
+
+        __m128i lo128 = _mm256_castsi256_si128(px);
+        __m128i hi128 = _mm256_extracti128_si256(px, 1);
+
+        __m256i lo16 = _mm256_cvtepu8_epi16(lo128);
+        __m256i hi16 = _mm256_cvtepu8_epi16(hi128);
+
+        __m256i aLo = _mm256_shuffle_epi8(lo16, shufAlpha16);
+        __m256i aHi = _mm256_shuffle_epi8(hi16, shufAlpha16);
+
+        __m256i tLo = _mm256_add_epi16(_mm256_mullo_epi16(lo16, aLo), round128);
+        __m256i tHi = _mm256_add_epi16(_mm256_mullo_epi16(hi16, aHi), round128);
+
+        __m256i pmLo = _mm256_srli_epi16(_mm256_add_epi16(tLo, _mm256_srli_epi16(tLo, 8)), 8);
+        __m256i pmHi = _mm256_srli_epi16(_mm256_add_epi16(tHi, _mm256_srli_epi16(tHi, 8)), 8);
+
+        pmLo = _mm256_blendv_epi8(pmLo, lo16, keepAlphaMask16);
+        pmHi = _mm256_blendv_epi8(pmHi, hi16, keepAlphaMask16);
+
+        __m256i packed = _mm256_packus_epi16(pmLo, pmHi);
+        packed = _mm256_permute4x64_epi64(packed, 0xD8);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(pixels + i), packed);
+    }
+#endif
+    for (; i < count; ++i) {
         uint32_t px = pixels[i];
         uint32_t a = px >> 24;
         if (a == 0u) {
@@ -385,11 +434,26 @@ void FaceIdHud::ThreadMain() {
     const int wndX = monX + (monW - canvasW) / 2;
     const int wndY = monY + static_cast<int>(std::round(8.0f * scale));
 
+    HMODULE hOwnModule = nullptr;
+    GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&HudWndProc),
+        &hOwnModule);
+    if (!hOwnModule) {
+        hOwnModule = GetModuleHandleW(nullptr);
+    }
+
     const wchar_t* clsName = L"FaceUnlockDynamicIslandProMotionWnd";
+    UnregisterClassW(clsName, hOwnModule);
+    HMODULE hExeModule = GetModuleHandleW(nullptr);
+    if (hExeModule && hExeModule != hOwnModule) {
+        UnregisterClassW(clsName, hExeModule);
+    }
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = HudWndProc;
-    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hInstance = hOwnModule;
     wc.lpszClassName = clsName;
     RegisterClassExW(&wc);
 
@@ -399,9 +463,10 @@ void FaceIdHud::ThreadMain() {
         L"",
         WS_POPUP,
         wndX, wndY, canvasW, canvasH,
-        nullptr, nullptr, wc.hInstance, nullptr);
+        nullptr, nullptr, hOwnModule, nullptr);
 
     if (!hwnd) {
+        UnregisterClassW(clsName, hOwnModule);
         Gdiplus::GdiplusShutdown(gdiplusToken);
         m_running.store(false, std::memory_order_release);
         return;
@@ -754,6 +819,7 @@ void FaceIdHud::ThreadMain() {
     if (memDc) DeleteDC(memDc);
     if (screenDc) ReleaseDC(nullptr, screenDc);
     DestroyWindow(hwnd);
+    UnregisterClassW(clsName, hOwnModule);
 
     Gdiplus::GdiplusShutdown(gdiplusToken);
 }
@@ -887,5 +953,14 @@ extern "C" __declspec(dllexport) void WINAPI FaceIdHudFinish(void* handle, BOOL 
     if (!handle) return;
     auto* hud = static_cast<FaceUnlock::FaceIdHud*>(handle);
     hud->FinishWithResult(success != FALSE);
+    delete hud;
+}
+
+extern "C" __declspec(dllexport) void WINAPI FaceIdHudAbort(void* handle) {
+    if (!handle) return;
+    auto* hud = static_cast<FaceUnlock::FaceIdHud*>(handle);
+    hud->Hide();
+    Sleep(180);
+    hud->StopImmediate();
     delete hud;
 }

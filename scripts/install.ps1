@@ -32,8 +32,16 @@ New-Item -ItemType Directory -Force -Path $BinDir, $ModelsDir, $VaultDir | Out-N
 & icacls.exe $VaultDir /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:(OI)(CI)(F)" "BUILTIN\Administrators:(OI)(CI)(F)" | Out-Null
 
 Write-Host "[2/5] Installing C++20 Biometric Engine & ONNX Runtime..." -ForegroundColor White
+$ExistingBroker = Join-Path $BinDir 'FaceIdConsentBroker.exe'
+if (Test-Path $ExistingBroker) {
+    & $ExistingBroker --stop | Out-Null
+    Start-Sleep -Milliseconds 200
+}
+Get-Process -Name 'FaceIdConsentBroker', 'FaceIdManager' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
 $RequiredDist = @(
     @{ Src = (Join-Path $RepoRoot 'dist\FaceCredentialProvider.dll');      Dst = (Join-Path $BinDir 'FaceCredentialProvider.dll') },
+    @{ Src = (Join-Path $RepoRoot 'dist\FaceIdConsentBroker.exe');         Dst = (Join-Path $BinDir 'FaceIdConsentBroker.exe') },
     @{ Src = (Join-Path $RepoRoot 'dist\onnxruntime.dll');                 Dst = (Join-Path $BinDir 'onnxruntime.dll') },
     @{ Src = (Join-Path $RepoRoot 'dist\onnxruntime_providers_shared.dll');Dst = (Join-Path $BinDir 'onnxruntime_providers_shared.dll') },
     @{ Src = (Join-Path $RepoRoot 'FaceIdManager.exe');                    Dst = (Join-Path $BinDir 'FaceIdManager.exe') }
@@ -71,6 +79,12 @@ if ($LASTEXITCODE -ne 0) {
 $logonUiKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI'
 if (Test-Path $logonUiKey) {
     Set-ItemProperty -Path $logonUiKey -Name 'LastLoggedOnProvider' -Value '{F8A0B4D9-3C7F-4B0A-9E21-8C1B1E2B7C10}' -Type String -ErrorAction SilentlyContinue
+}
+
+# Restart Consent Broker if user had enabled it previously
+$existingTask = Get-ScheduledTask -TaskName 'FaceUnlockConsentBroker' -ErrorAction SilentlyContinue
+if ($existingTask -and (Test-Path (Join-Path $BinDir 'FaceIdConsentBroker.exe'))) {
+    Start-Process -FilePath (Join-Path $BinDir 'FaceIdConsentBroker.exe') -WindowStyle Hidden
 }
 
 Write-Host "`nInstallation complete! (0 MB background RAM - 100% On-Demand)" -ForegroundColor Green

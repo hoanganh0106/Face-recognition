@@ -172,7 +172,8 @@ FaceCredential::FaceCredential()
       m_prevClickDown(false),
       m_clickProbePending(false),
       m_clickProbeTick(0),
-      m_lastScanEndTick(0) {}
+      m_lastScanEndTick(0),
+      m_lastSuccessSubmitTick(0) {}
 
 FaceCredential::~FaceCredential() {
     StopRetryWatch();
@@ -190,6 +191,7 @@ HRESULT FaceCredential::Initialize(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,
     m_pProvider = ownerProvider;
     m_userSid = userSid;
     m_autoTriggered = false;
+    m_lastSuccessSubmitTick = 0;
     return S_OK;
 }
 
@@ -207,6 +209,7 @@ void FaceCredential::PrepareImmediateRescan() noexcept {
     m_autoTriggered = false;
     m_waitingForRetry = false;
     m_rescanPending = true;
+    m_lastSuccessSubmitTick = 0;
     m_status = L"";
 }
 
@@ -368,16 +371,26 @@ void FaceCredential::StartRetryWatch() noexcept {
     }
 
     if (!m_hwndRetry) {
+        HMODULE hOwnModule = nullptr;
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&RetryMsgWndProc),
+            &hOwnModule);
+        if (!hOwnModule) {
+            hOwnModule = GetModuleHandleW(nullptr);
+        }
+
         const wchar_t* cls = L"FaceUnlockStaRetryMsgWnd";
+        UnregisterClassW(cls, hOwnModule);
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = RetryMsgWndProc;
-        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hInstance = hOwnModule;
         wc.lpszClassName = cls;
         RegisterClassExW(&wc);
 
         m_hwndRetry = CreateWindowExW(0, cls, L"", 0, 0, 0, 0, 0,
-                                      HWND_MESSAGE, nullptr, wc.hInstance, this);
+                                      HWND_MESSAGE, nullptr, hOwnModule, this);
     }
     if (m_hwndRetry) {
         SetTimer(m_hwndRetry, kRetryTimerId, kRetryPollIntervalMs, nullptr);
@@ -389,6 +402,14 @@ void FaceCredential::StopRetryWatch() noexcept {
         KillTimer(m_hwndRetry, kRetryTimerId);
         DestroyWindow(m_hwndRetry);
         m_hwndRetry = nullptr;
+
+        HMODULE hOwnModule = nullptr;
+        if (GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(&RetryMsgWndProc),
+                &hOwnModule) && hOwnModule) {
+            UnregisterClassW(L"FaceUnlockStaRetryMsgWnd", hOwnModule);
+        }
     }
 }
 
@@ -482,6 +503,12 @@ IFACEMETHODIMP FaceCredential::GetSerialization(
     *pcpsiOptionalStatusIcon = CPSI_NONE;
     if (ppwszOptionalStatusText) *ppwszOptionalStatusText = nullptr;
 
+    // Prevent LogonUI spurious re-entry right after returning a valid credential while LSA unlocks
+    if (m_lastSuccessSubmitTick != 0 && (GetTickCount64() - m_lastSuccessSubmitTick < 3500ULL)) {
+        LogEvent("GetSerialization: skipped spurious post-success re-entry");
+        return S_OK;
+    }
+
     LogEvent("GetSerialization: scan start");
     m_inScan = true;
     m_hasScanned = true;
@@ -547,6 +574,7 @@ IFACEMETHODIMP FaceCredential::GetSerialization(
 
     pcpcs->clsidCredentialProvider = CLSID_FaceCredentialProvider;
     *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;
+    m_lastSuccessSubmitTick = GetTickCount64();
     LogEvent("GetSerialization: credential returned");
     return S_OK;
 }
@@ -556,6 +584,9 @@ IFACEMETHODIMP FaceCredential::ReportResult(NTSTATUS ntsStatus, NTSTATUS ntsSubs
                                             CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon) {
     LogEvent("ReportResult status=0x%08lx substatus=0x%08lx",
              static_cast<unsigned long>(ntsStatus), static_cast<unsigned long>(ntsSubstatus));
+    if (ntsStatus < 0) {
+        m_lastSuccessSubmitTick = 0;
+    }
     *ppwszOptionalStatusText = nullptr;
     *pcpsiOptionalStatusIcon = CPSI_NONE;
     return S_OK;

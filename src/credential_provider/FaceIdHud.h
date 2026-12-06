@@ -69,3 +69,4 @@ HBITMAP CreateFaceIdSignInOptionBitmap();
 extern "C" __declspec(dllexport) void WINAPI PreviewFaceIdHud(BOOL success);
 extern "C" __declspec(dllexport) void* WINAPI FaceIdHudStart();
 extern "C" __declspec(dllexport) void WINAPI FaceIdHudFinish(void* handle, BOOL success);
+extern "C" __declspec(dllexport) void WINAPI FaceIdHudAbort(void* handle);
