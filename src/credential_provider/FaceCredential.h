@@ -93,6 +93,8 @@ private:
     bool m_clickProbePending;
     ULONGLONG m_clickProbeTick;
     ULONGLONG m_lastScanEndTick;
+    ULONGLONG m_cameraWaitUntil = 0;  // non-zero: rescan by itself once a webcam appears
+    ULONGLONG m_lastCameraProbe = 0;
     ULONGLONG m_lastSuccessSubmitTick;
 
     FaceIdHud m_hud;

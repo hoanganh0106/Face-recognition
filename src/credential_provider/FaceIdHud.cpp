@@ -380,6 +380,13 @@ void FaceIdHud::FinishWithResult(bool success, bool stayVisibleOnFail) {
     StopImmediate();
 }
 
+void FaceIdHud::FinishSuccessAsync() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_running.load(std::memory_order_acquire)) {
+        m_phase.store(static_cast<int>(Phase::Success), std::memory_order_release);
+    }
+}
+
 void FaceIdHud::Hide() {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_running.load(std::memory_order_acquire)) {

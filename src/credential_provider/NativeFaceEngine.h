@@ -22,6 +22,11 @@ struct VerifyStats {
     float bestSimilarity = 0.0f;
     float realScore = 0.0f;
     double elapsedMs = 0.0;
+    // Phase timings measured from the start of the scan (0 = phase never reached).
+    double cameraOpenMs = 0.0;
+    double firstFrameMs = 0.0;
+    double modelsReadyMs = 0.0;
+    int framesProcessed = 0;
     std::string error;
 };
 
@@ -43,7 +48,11 @@ struct VaultInfo {
 bool NativeRequestUnlock(std::wstring& username,
                          std::wstring& password,
                          std::wstring& domain,
-                         std::string& errorOut);
+                         std::string& errorOut,
+                         VerifyStats* statsOut = nullptr);
+
+// True when at least one webcam is enumerated. Does not turn the camera on.
+bool NativeCameraPresent();
 
 // Live webcam verification test without returning plaintext credentials (for Desktop test button).
 // Reads at least maxFrames frames, and keeps reading until minScanMs has passed since the

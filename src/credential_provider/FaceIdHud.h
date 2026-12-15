@@ -30,6 +30,9 @@ public:
     // back to the scanning accent and stays on screen in Idle until StartScanning() or Hide().
     void FinishWithResult(bool success, bool stayVisibleOnFail = false);
 
+    // Starts the green checkmark and returns at once; the island retracts on its own.
+    void FinishSuccessAsync();
+
     // Retracts a visible island without blocking the caller.
     void Hide();
 

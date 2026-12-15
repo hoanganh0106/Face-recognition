@@ -18,6 +18,8 @@ constexpr UINT_PTR kRetryTimerId = 0xFAce1D01;
 constexpr UINT kRetryPollIntervalMs = 40;
 constexpr UINT kMsgClickProbeResult = WM_APP + 0x1D;
 constexpr ULONGLONG kClickProbeTimeoutMs = 1500;
+static constexpr ULONGLONG kCameraProbeIntervalMs = 500ULL;
+static constexpr ULONGLONG kCameraWaitMs = 20000ULL;
 constexpr const wchar_t* kRetryHint = L"Chạm hoặc nhấn Space / Enter để quét lại Face ID";
 
 // {ff48dba4-60ef-4201-aa87-54103eef594e}
@@ -444,6 +446,19 @@ void FaceCredential::PollRetryKeys() noexcept {
 
     if (now - m_lastScanEndTick < 350ULL) return;
 
+    if (m_cameraWaitUntil != 0) {
+        if (now > m_cameraWaitUntil) {
+            m_cameraWaitUntil = 0;
+        } else if (now - m_lastCameraProbe >= kCameraProbeIntervalMs) {
+            m_lastCameraProbe = now;
+            if (NativeCameraPresent()) {
+                m_cameraWaitUntil = 0;
+                TriggerRescan("camera-ready");
+                return;
+            }
+        }
+    }
+
     if (m_waitingForWake && (clickEdge || wakeKey >= 0)) {
         char reason[32] = "wake-click";
         if (!clickEdge) snprintf(reason, sizeof(reason), "wake-key 0x%02x", wakeKey);
@@ -525,24 +540,34 @@ IFACEMETHODIMP FaceCredential::GetSerialization(
 
     std::wstring user, pw, dom;
     std::string err;
+    VerifyStats stats{};
     bool ok = false;
     try {
-        ok = NativeRequestUnlock(user, pw, dom, err);
+        ok = NativeRequestUnlock(user, pw, dom, err, &stats);
     } catch (...) {
         ok = false;
         err = "cpp-exception";
     }
 
     LogEvent("GetSerialization: scan end ok=%d err=%s", ok, err.c_str());
-    m_hud.FinishWithResult(ok, true);
-    LogEvent("GetSerialization: island finished");
+    LogEvent("Timing camOpen=%.0f firstFrame=%.0f models=%.0f frames=%d total=%.0fms sim=%.3f",
+             stats.cameraOpenMs, stats.firstFrameMs, stats.modelsReadyMs, stats.framesProcessed,
+             stats.elapsedMs, stats.bestSimilarity);
     m_inScan = false;
     m_lastScanEndTick = GetTickCount64();
 
     if (!ok) {
+        m_hud.FinishWithResult(false, true);
         if (!pw.empty()) SecureZeroMemory(pw.data(), pw.size() * sizeof(wchar_t));
         m_status = kRetryHint;
         m_waitingForRetry = true;
+        if (err == "no-webcam-found") {
+            // After resume/boot the webcam can take 10+ s to enumerate; poll without
+            // blocking LogonUI. Keep the first deadline across repeated failures.
+            if (m_cameraWaitUntil == 0) m_cameraWaitUntil = GetTickCount64() + kCameraWaitMs;
+        } else {
+            m_cameraWaitUntil = 0;
+        }
         if (m_pEvents) {
             m_pEvents->SetFieldString(this, FIELD_STATUS, m_status.c_str());
         }
@@ -564,6 +589,7 @@ IFACEMETHODIMP FaceCredential::GetSerialization(
 
     if (FAILED(hr)) {
         LogEvent("GetSerialization: pack failed hr=0x%08lx", static_cast<unsigned long>(hr));
+        m_hud.FinishWithResult(false, true);
         m_status = L"Lỗi xác thực — hãy chọn PIN/Mật khẩu bên dưới";
         m_waitingForRetry = true;
         if (m_pEvents) {
@@ -572,6 +598,8 @@ IFACEMETHODIMP FaceCredential::GetSerialization(
         return S_OK;
     }
 
+    // Windows unlocks while the checkmark plays; LogonUI must not wait for the animation.
+    m_hud.FinishSuccessAsync();
     pcpcs->clsidCredentialProvider = CLSID_FaceCredentialProvider;
     *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;
     m_lastSuccessSubmitTick = GetTickCount64();

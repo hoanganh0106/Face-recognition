@@ -21,12 +21,14 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <immintrin.h>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -46,6 +48,7 @@ constexpr wchar_t kPinVaultFile[]  = L"C:\\ProgramData\\FaceUnlock\\vault\\pin.d
 
 constexpr char     kVaultEntropy[]    = "FaceUnlockNativeCpp20Vault::v2.0";
 constexpr char     kPinVaultEntropy[] = "FaceUnlockNativeCpp20PinVault::v1.0";
+constexpr int      kCameraRetryMs  = 1000;
 constexpr uint32_t kEmbedMagic     = 0x46414345u;  // 'FACE'
 constexpr uint32_t kEmbedVersion   = 1u;
 constexpr uint32_t kEmbedDim       = 128u;
@@ -1126,6 +1129,74 @@ private:
 };
 
 // ============================================================================
+// Background teardown: stopping a UVC stream blocks for ~400 ms, which must not delay unlock
+// ============================================================================
+
+struct LiveSession {
+    OrtBiometricPipeline ort;
+    MfWebcam cam;  // declared last so the webcam is always released first
+};
+
+std::mutex g_teardownMutex;
+std::condition_variable g_teardownCv;
+int g_teardownPending = 0;
+
+// The camera cannot be reopened while the previous session is still releasing it.
+void WaitForPendingTeardown() {
+    std::unique_lock<std::mutex> lock(g_teardownMutex);
+    g_teardownCv.wait_for(lock, std::chrono::milliseconds(2000), [] { return g_teardownPending == 0; });
+}
+
+struct TeardownContext {
+    LiveSession* session;
+    HANDLE started;
+    HMODULE module;
+};
+
+DWORD WINAPI TeardownThread(LPVOID param) {
+    TeardownContext ctx = *static_cast<TeardownContext*>(param);
+    {
+        CoInitGuard com(COINIT_MULTITHREADED);
+        SetEvent(ctx.started);  // param and ctx.started are invalid from here on
+        delete ctx.session;
+        {
+            std::lock_guard<std::mutex> lock(g_teardownMutex);
+            --g_teardownPending;
+        }
+        g_teardownCv.notify_all();
+    }
+    FreeLibraryAndExitThread(ctx.module, 0);
+}
+
+void ReleaseSessionAsync(std::unique_ptr<LiveSession> session) {
+    TeardownContext ctx{ session.get(), CreateEventW(nullptr, TRUE, FALSE, nullptr), nullptr };
+    if (!ctx.started) return;  // falls back to synchronous release
+
+    // Hold a module reference: hosts may FreeLibrary this DLL as soon as the scan returns.
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           reinterpret_cast<LPCWSTR>(&TeardownThread), &ctx.module)) {
+        {
+            std::lock_guard<std::mutex> lock(g_teardownMutex);
+            ++g_teardownPending;
+        }
+        HANDLE thread = CreateThread(nullptr, 0, TeardownThread, &ctx, 0, nullptr);
+        if (thread) {
+            session.release();
+            // Keep the caller's COM apartment alive until the worker has joined the MTA.
+            WaitForSingleObject(ctx.started, INFINITE);
+            CloseHandle(thread);
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(g_teardownMutex);
+                --g_teardownPending;
+            }
+            FreeLibrary(ctx.module);
+        }
+    }
+    CloseHandle(ctx.started);
+}
+
+// ============================================================================
 // Enrolled Embeddings Storage
 // ============================================================================
 
@@ -1502,6 +1573,25 @@ VaultInfo NativeQueryVaultInfo() {
     return info;
 }
 
+bool NativeCameraPresent() {
+    CoInitGuard com(COINIT_MULTITHREADED);
+    if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) return false;
+    UINT32 count = 0;
+    {
+        ComPtr<IMFAttributes> attr;
+        IMFActivate** devices = nullptr;
+        if (SUCCEEDED(MFCreateAttributes(attr.AddressOf(), 1)) &&
+            SUCCEEDED(attr->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                                    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)) &&
+            SUCCEEDED(MFEnumDeviceSources(attr.Get(), &devices, &count)) && devices) {
+            for (UINT32 i = 0; i < count; ++i) devices[i]->Release();
+            CoTaskMemFree(devices);
+        }
+    }
+    MFShutdown();
+    return count > 0;
+}
+
 VerifyStats NativeVerifyLiveCamera(int maxFrames, int minScanMs, HWND cancelWatchHwnd) {
     auto t0 = std::chrono::steady_clock::now();
     VerifyStats stats{};
@@ -1513,38 +1603,71 @@ VerifyStats NativeVerifyLiveCamera(int maxFrames, int minScanMs, HWND cancelWatc
 
     CoInitGuard comMain(COINIT_MULTITHREADED);
 
+    WaitForPendingTeardown();
+
+    auto msSinceStart = [&t0]() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    auto isCancelled = [cancelWatchHwnd]() {
+        return cancelWatchHwnd != nullptr && (!IsWindow(cancelWatchHwnd) || !IsWindowVisible(cancelWatchHwnd));
+    };
+
+    auto session = std::make_unique<LiveSession>();
+    OrtBiometricPipeline& ortPipe = session->ort;
+    MfWebcam& cam = session->cam;
+
     // Launch ONNX Runtime model loading IN PARALLEL on a worker thread while keeping
-    // all MediaFoundation / COM camera Open + Read + Close strictly on this single thread.
+    // all MediaFoundation / COM camera Open + Read strictly on this single thread.
     std::string ortErr;
-    OrtBiometricPipeline ortPipe;
-    auto ortFuture = std::async(std::launch::async, [&ortPipe, &db, &ortErr]() -> bool {
-        return ortPipe.Initialize(db.antiSpoofing, ortErr);
+    double ortReadyMs = 0.0;
+    auto ortFuture = std::async(std::launch::async, [&]() -> bool {
+        bool ok = ortPipe.Initialize(db.antiSpoofing, ortErr);
+        ortReadyMs = msSinceStart();
+        return ok;
     });
 
-    MfWebcam cam;
+    // Right after resume the USB webcam may not be enumerated yet, so retry briefly.
     std::string camErr;
-    if (!cam.Open(0, camErr)) {
+    const auto openDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kCameraRetryMs);
+    bool camOpen = cam.Open(0, camErr);
+    while (!camOpen && (camErr == "no-webcam-found" || camErr == "webcam-activate-failed") &&
+           std::chrono::steady_clock::now() < openDeadline) {
+        if (isCancelled()) {
+            camErr = "cancelled";
+            break;
+        }
+        Sleep(100);
+        camOpen = cam.Open(0, camErr);
+    }
+    if (!camOpen) {
         ortFuture.wait();
         stats.error = camErr;
+        stats.elapsedMs = msSinceStart();
+        ReleaseSessionAsync(std::move(session));
         return stats;
     }
+    stats.cameraOpenMs = msSinceStart();
 
-    struct CamCloseGuard {
-        MfWebcam& ref;
-        ~CamCloseGuard() { ref.Close(); }
-    } camGuard{ cam };
-
-    if (!ortFuture.get()) {
-        stats.error = ortErr;
-        return stats;
-    }
-
+    const auto scanStart = std::chrono::steady_clock::now();
     std::vector<uint8_t> bgrFrame;
     int fw = 0, fh = 0;
 
+    // The sensor only starts streaming on the first read (~1.5 s), so start it before
+    // waiting for the models instead of after.
+    bool framePrefetched = cam.ReadFrameBgr(bgrFrame, fw, fh);
+    if (framePrefetched) stats.firstFrameMs = msSinceStart();
+
+    const bool ortOk = ortFuture.get();
+    stats.modelsReadyMs = ortReadyMs;
+    if (!ortOk) {
+        stats.error = ortErr;
+        stats.elapsedMs = msSinceStart();
+        ReleaseSessionAsync(std::move(session));
+        return stats;
+    }
+
     int totalFrames = (std::max)(1, maxFrames);
     const int maxWallMs = (std::max)(minScanMs + 1200, 3800);
-    const auto scanStart = std::chrono::steady_clock::now();
     auto withinMinScan = [&]() {
         return std::chrono::steady_clock::now() - scanStart < std::chrono::milliseconds(minScanMs);
     };
@@ -1552,14 +1675,18 @@ VerifyStats NativeVerifyLiveCamera(int maxFrames, int minScanMs, HWND cancelWatc
         if (std::chrono::steady_clock::now() - scanStart >= std::chrono::milliseconds(maxWallMs)) {
             break;
         }
-        if (cancelWatchHwnd != nullptr && (!IsWindow(cancelWatchHwnd) || !IsWindowVisible(cancelWatchHwnd))) {
+        if (isCancelled()) {
             stats.error = "cancelled";
             break;
         }
-        if (!cam.ReadFrameBgr(bgrFrame, fw, fh)) {
+        if (framePrefetched) {
+            framePrefetched = false;
+        } else if (!cam.ReadFrameBgr(bgrFrame, fw, fh)) {
             Sleep(10);
             continue;
         }
+        if (stats.firstFrameMs == 0.0) stats.firstFrameMs = msSinceStart();
+        ++stats.framesProcessed;
 
         FaceBox5 face{};
         if (!ortPipe.DetectFace(bgrFrame.data(), fw, fh, face)) {
@@ -1587,15 +1714,14 @@ VerifyStats NativeVerifyLiveCamera(int maxFrames, int minScanMs, HWND cancelWatc
         }
         if (sim >= db.threshold) {
             stats.matched = true;
-            break;  // Instant match — shut down camera hardware immediately!
+            break;  // Instant match
         }
     }
 
-    // Explicitly shut down hardware webcam BEFORE returning so LED turns OFF immediately
-    cam.Close();
+    // Start shutting the webcam down now (LED OFF) without making the caller wait for it
+    ReleaseSessionAsync(std::move(session));
 
-    stats.elapsedMs = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - t0).count();
+    stats.elapsedMs = msSinceStart();
     if (!stats.matched && stats.error.empty()) {
         stats.error = stats.faceDetected ? (stats.isReal ? "face-mismatch" : "spoof-detected") : "no-face";
     }
@@ -1605,8 +1731,10 @@ VerifyStats NativeVerifyLiveCamera(int maxFrames, int minScanMs, HWND cancelWatc
 bool NativeRequestUnlock(std::wstring& username,
                          std::wstring& password,
                          std::wstring& domain,
-                         std::string& errorOut) {
+                         std::string& errorOut,
+                         VerifyStats* statsOut) {
     VerifyStats vs = NativeVerifyLiveCamera(6, 3000);
+    if (statsOut) *statsOut = vs;
     if (!vs.matched) {
         errorOut = vs.error.empty() ? "no-match" : vs.error;
         return false;
@@ -1725,6 +1853,7 @@ bool NativeEnrollFromWebcam(uint32_t targetSamples,
     OrtBiometricPipeline ortPipe;
     if (!ortPipe.Initialize(false, errorOut)) return false;
 
+    WaitForPendingTeardown();
     MfWebcam cam;
     if (!cam.Open(0, errorOut)) return false;
 

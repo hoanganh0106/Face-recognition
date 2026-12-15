@@ -40,6 +40,16 @@ constexpr wchar_t kEmbeddingsPath[]  = L"C:\\ProgramData\\FaceUnlock\\embeddings
 constexpr wchar_t kPinVaultPath[]    = L"C:\\ProgramData\\FaceUnlock\\vault\\pin.dpapi";
 
 constexpr UINT WM_APP_CONSENT_CANDIDATE = WM_APP + 0x41;
+constexpr UINT WM_APP_CONSENT_RECHECK   = WM_APP + 0x42;
+constexpr UINT_PTR kRecheckTimerId      = 1;
+
+// XAML normally shows the PIN box within a few seconds. Past that the dialog is on another
+// sign-in option, so keep watching slowly in case the user switches to PIN.
+constexpr ULONGLONG kFastPollMs  = 5000ULL;
+constexpr ULONGLONG kSlowPollMs  = 120000ULL;
+// Dialog opened on fingerprint/face/passkey: start scanning once the PIN option has been
+// listed this long without any edit box, so a half-built dialog is not misread.
+constexpr ULONGLONG kPinOptionSettleMs = 300ULL;
 
 // CUIAutomation CLSID & IUIAutomation IID (avoids toolchain libuuid mismatches)
 const CLSID kClsidCUIAutomation = {
@@ -70,9 +80,9 @@ ProviderDllExports g_provider{};
 HWND g_msgHwnd = nullptr;
 std::atomic<bool> g_scanActive{ false };
 std::atomic<bool> g_shuttingDown{ false };
-HWND g_lastFailedHwnd = nullptr;
-HWND g_lastSucceededHwnd = nullptr;
-ULONGLONG g_lastScanEndTick = 0;
+std::atomic<HWND> g_lastFailedHwnd{ nullptr };
+std::atomic<HWND> g_lastSucceededHwnd{ nullptr };
+std::atomic<ULONGLONG> g_lastScanEndTick{ 0 };
 wchar_t g_expectedBrokerPath[MAX_PATH]{};
 
 void InitExpectedBrokerPath() noexcept {
@@ -170,116 +180,178 @@ struct ConsentDialogProbe {
     CONTROLTYPEID uiaFocusedType = 0;
     bool uiaFocusedIsPassword = false;
     bool hasPinMarker = false;
+    bool hasPinOption = false;  // the sign-in option list offers PIN (it may not be the active one)
     bool isPinConsentDialog = false;
     bool focusedPinBox = false;
 };
 
+// One UI Automation client per worker thread. The cache request makes FindAll return every
+// property in a single cross-process call instead of one call per element and property.
+class UiaSession {
+public:
+    UiaSession() noexcept {
+        m_comReady = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+        if (FAILED(CoCreateInstance(kClsidCUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                                    kIidIUIAutomation, reinterpret_cast<void**>(&uia))) || !uia) {
+            uia = nullptr;
+            return;
+        }
+        uia->CreateTrueCondition(&trueCond);
+        if (SUCCEEDED(uia->CreateCacheRequest(&cache)) && cache) {
+            for (PROPERTYID prop : { UIA_ControlTypePropertyId, UIA_NamePropertyId,
+                                     UIA_AutomationIdPropertyId, UIA_IsOffscreenPropertyId,
+                                     UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId }) {
+                cache->AddProperty(prop);
+            }
+        }
+    }
+    ~UiaSession() {
+        if (cache) cache->Release();
+        if (trueCond) trueCond->Release();
+        if (uia) uia->Release();
+        if (m_comReady) CoUninitialize();
+    }
+    UiaSession(const UiaSession&) = delete;
+    UiaSession& operator=(const UiaSession&) = delete;
+
+    bool Ready() const noexcept { return uia && trueCond && cache; }
+
+    IUIAutomation* uia = nullptr;
+    IUIAutomationCondition* trueCond = nullptr;
+    IUIAutomationCacheRequest* cache = nullptr;
+
+private:
+    bool m_comReady = false;
+};
+
+std::wstring TakeBstr(BSTR value) {
+    std::wstring out;
+    if (value) {
+        out = value;
+        SysFreeString(value);
+    }
+    return out;
+}
+
+bool IsPinMarkerText(const std::wstring& name) {
+    for (const wchar_t* marker : { L"pin", L"making sure", L"đảm bảo", L"xác minh", L"xác nhận",
+                                   L"passkey", L"windows security", L"bảo mật windows" }) {
+        if (ContainsCaseInsensitive(name, marker)) return true;
+    }
+    return false;
+}
+
+// True when `name` contains PIN as a whole word ("PIN", "Windows Hello PIN", "Mã PIN").
+bool IsPinOptionName(const std::wstring& name) {
+    for (size_t i = 0; i + 3 <= name.size(); ++i) {
+        if (_wcsnicmp(name.c_str() + i, L"pin", 3) == 0 &&
+            (i == 0 || !std::iswalnum(name[i - 1])) &&
+            (i + 3 == name.size() || !std::iswalnum(name[i + 3]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Inspects the XAML UIA tree of CredentialUIBroker.exe to distinguish a local Windows Hello
 // PIN / UserConsentVerifier prompt ("Making sure it's you" / "Enter your PIN") from remote
 // server / SMB username+password prompts, and optionally snaps focus into the PIN box.
-ConsentDialogProbe InspectCredentialDialogUia(HWND targetHwnd, bool focusPinField) noexcept {
+// `layoutOut` receives control types and automation ids (never names or values) for the log.
+ConsentDialogProbe InspectCredentialDialogUia(UiaSession& session, HWND targetHwnd, bool focusPinField,
+                                              std::string* layoutOut = nullptr,
+                                              IUIAutomationElement** pinOptionOut = nullptr) {
     ConsentDialogProbe probe{};
-    if (!IsTrustedCredentialBrokerWindow(targetHwnd)) {
+    if (!session.Ready() || !IsTrustedCredentialBrokerWindow(targetHwnd)) {
         return probe;
     }
 
-    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    IUIAutomation* uia = nullptr;
-    if (SUCCEEDED(CoCreateInstance(kClsidCUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
-                                   kIidIUIAutomation, reinterpret_cast<void**>(&uia))) && uia) {
-        IUIAutomationElement* root = nullptr;
-        if (SUCCEEDED(uia->ElementFromHandle(targetHwnd, &root)) && root) {
-            IUIAutomationCondition* trueCond = nullptr;
-            if (SUCCEEDED(uia->CreateTrueCondition(&trueCond)) && trueCond) {
-                IUIAutomationElementArray* all = nullptr;
-                if (SUCCEEDED(root->FindAll(TreeScope_Descendants, trueCond, &all)) && all) {
-                    int count = 0;
-                    all->get_Length(&count);
-                    probe.totalElements = count;
+    IUIAutomationElement* root = nullptr;
+    if (SUCCEEDED(session.uia->ElementFromHandle(targetHwnd, &root)) && root) {
+        IUIAutomationElementArray* all = nullptr;
+        if (SUCCEEDED(root->FindAllBuildCache(TreeScope_Descendants, session.trueCond,
+                                              session.cache, &all)) && all) {
+            int count = 0;
+            all->get_Length(&count);
+            probe.totalElements = count;
 
-                    IUIAutomationElement* pinElem = nullptr;
-                    for (int i = 0; i < count; ++i) {
-                        IUIAutomationElement* el = nullptr;
-                        if (FAILED(all->GetElement(i, &el)) || !el) continue;
+            IUIAutomationElement* pinElem = nullptr;
+            for (int i = 0; i < count; ++i) {
+                IUIAutomationElement* el = nullptr;
+                if (FAILED(all->GetElement(i, &el)) || !el) continue;
 
-                        CONTROLTYPEID ctrlType = 0;
-                        el->get_CurrentControlType(&ctrlType);
+                CONTROLTYPEID ctrlType = 0;
+                el->get_CachedControlType(&ctrlType);
 
-                        BSTR bName = nullptr;
-                        std::wstring name;
-                        if (SUCCEEDED(el->get_CurrentName(&bName)) && bName) {
-                            name = bName;
-                            SysFreeString(bName);
-                        }
+                BSTR text = nullptr;
+                el->get_CachedName(&text);
+                const std::wstring name = TakeBstr(text);
+                text = nullptr;
+                el->get_CachedAutomationId(&text);
+                const std::wstring autoId = TakeBstr(text);
 
-                        BSTR bAutoId = nullptr;
-                        std::wstring autoId;
-                        if (SUCCEEDED(el->get_CurrentAutomationId(&bAutoId)) && bAutoId) {
-                            autoId = bAutoId;
-                            SysFreeString(bAutoId);
-                        }
-
-                        if (!probe.hasPinMarker) {
-                            if (ContainsCaseInsensitive(name, L"pin") ||
-                                ContainsCaseInsensitive(name, L"making sure") ||
-                                ContainsCaseInsensitive(name, L"đảm bảo") ||
-                                ContainsCaseInsensitive(name, L"xác minh") ||
-                                ContainsCaseInsensitive(name, L"xác nhận") ||
-                                ContainsCaseInsensitive(name, L"passkey") ||
-                                ContainsCaseInsensitive(name, L"windows security") ||
-                                ContainsCaseInsensitive(name, L"bảo mật windows")) {
-                                probe.hasPinMarker = true;
-                            }
-                        }
-
-                        if (ctrlType == UIA_EditControlTypeId) {
-                            BOOL offscreen = FALSE;
-                            BOOL enabled = TRUE;
-                            el->get_CurrentIsOffscreen(&offscreen);
-                            el->get_CurrentIsEnabled(&enabled);
-
-                            if (!offscreen && enabled) {
-                                BOOL isPw = FALSE;
-                                el->get_CurrentIsPassword(&isPw);
-                                if (isPw || ContainsCaseInsensitive(autoId, L"PasswordField")) {
-                                    probe.secretEditCount++;
-                                    if (!pinElem) {
-                                        pinElem = el;
-                                        pinElem->AddRef();
-                                    }
-                                } else {
-                                    probe.plainEditCount++;
-                                }
-                            }
-                        }
-
-                        el->Release();
-                    }
-
-                    if (probe.secretEditCount == 1 && probe.plainEditCount == 0 && probe.hasPinMarker) {
-                        probe.isPinConsentDialog = true;
-                        if (focusPinField && pinElem) {
-                            if (SUCCEEDED(pinElem->SetFocus())) {
-                                probe.focusedPinBox = true;
-                            }
-                        }
-                    }
-
-                    if (pinElem) {
-                        pinElem->Release();
-                    }
-                    all->Release();
+                if (layoutOut && layoutOut->size() < 360) {
+                    char item[64]{};
+                    std::snprintf(item, sizeof(item), " %ld:%.40ls", static_cast<long>(ctrlType), autoId.c_str());
+                    *layoutOut += item;
                 }
-                trueCond->Release();
-            }
-            root->Release();
-        }
 
-        if (focusPinField) {
-            Sleep(25);
+                if (!probe.hasPinMarker && IsPinMarkerText(name)) {
+                    probe.hasPinMarker = true;
+                }
+
+                if (ctrlType == UIA_ListItemControlTypeId && !probe.hasPinOption && IsPinOptionName(name)) {
+                    BOOL enabled = FALSE;
+                    el->get_CachedIsEnabled(&enabled);
+                    if (enabled) {
+                        probe.hasPinOption = true;
+                        if (pinOptionOut) {
+                            el->AddRef();
+                            *pinOptionOut = el;
+                        }
+                    }
+                }
+
+                if (ctrlType == UIA_EditControlTypeId) {
+                    BOOL offscreen = FALSE;
+                    BOOL enabled = TRUE;
+                    el->get_CachedIsOffscreen(&offscreen);
+                    el->get_CachedIsEnabled(&enabled);
+
+                    if (!offscreen && enabled) {
+                        BOOL isPw = FALSE;
+                        el->get_CachedIsPassword(&isPw);
+                        if (isPw || ContainsCaseInsensitive(autoId, L"PasswordField")) {
+                            probe.secretEditCount++;
+                            if (!pinElem) {
+                                pinElem = el;
+                                pinElem->AddRef();
+                            }
+                        } else {
+                            probe.plainEditCount++;
+                        }
+                    }
+                }
+
+                el->Release();
+            }
+
+            if (probe.secretEditCount == 1 && probe.plainEditCount == 0 && probe.hasPinMarker) {
+                probe.isPinConsentDialog = true;
+                if (focusPinField && pinElem && SUCCEEDED(pinElem->SetFocus())) {
+                    probe.focusedPinBox = true;
+                }
+            }
+
+            if (pinElem) pinElem->Release();
+            all->Release();
         }
+        root->Release();
+    }
+
+    if (focusPinField) {
+        Sleep(25);
         IUIAutomationElement* focusedEl = nullptr;
-        if (SUCCEEDED(uia->GetFocusedElement(&focusedEl)) && focusedEl) {
+        if (SUCCEEDED(session.uia->GetFocusedElement(&focusedEl)) && focusedEl) {
             focusedEl->get_CurrentProcessId(&probe.uiaFocusedPid);
             focusedEl->get_CurrentControlType(&probe.uiaFocusedType);
             BOOL isPw = FALSE;
@@ -288,14 +360,64 @@ ConsentDialogProbe InspectCredentialDialogUia(HWND targetHwnd, bool focusPinFiel
             }
             focusedEl->Release();
         }
-
-        uia->Release();
-    }
-
-    if (SUCCEEDED(hrCom)) {
-        CoUninitialize();
     }
     return probe;
+}
+
+bool WaitForPinBox(UiaSession& session, HWND targetHwnd, ULONGLONG timeoutMs) {
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    do {
+        if (InspectCredentialDialogUia(session, targetHwnd, false).isPinConsentDialog) return true;
+        Sleep(20);
+    } while (GetTickCount64() < deadline && !g_shuttingDown.load(std::memory_order_acquire) &&
+             IsTrustedCredentialBrokerWindow(targetHwnd));
+    return false;
+}
+
+// Switches a dialog that is on another sign-in option (e.g. fingerprint) to PIN.
+// Only called after the face matched, so the other option stays usable until then.
+bool SwitchToPinOption(UiaSession& session, HWND targetHwnd) {
+    IUIAutomationElement* option = nullptr;
+    ConsentDialogProbe probe = InspectCredentialDialogUia(session, targetHwnd, false, nullptr, &option);
+    bool ready = probe.isPinConsentDialog;
+    if (!ready && option) {
+        IUIAutomationSelectionItemPattern* select = nullptr;
+        if (SUCCEEDED(option->GetCurrentPatternAs(UIA_SelectionItemPatternId, IID_PPV_ARGS(&select))) && select) {
+            HRESULT hr = select->Select();
+            select->Release();
+            ready = WaitForPinBox(session, targetHwnd, 800);
+            LogBroker("Select PIN option hr=0x%08lx pinBox=%d", static_cast<unsigned long>(hr), ready ? 1 : 0);
+        }
+        IUIAutomationInvokePattern* invoke = nullptr;
+        if (!ready && IsTrustedCredentialBrokerWindow(targetHwnd) &&
+            SUCCEEDED(option->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&invoke))) && invoke) {
+            HRESULT hr = invoke->Invoke();
+            invoke->Release();
+            ready = WaitForPinBox(session, targetHwnd, 2000);
+            LogBroker("Invoke PIN option hr=0x%08lx pinBox=%d", static_cast<unsigned long>(hr), ready ? 1 : 0);
+        }
+    }
+    if (option) option->Release();
+    return ready;
+}
+
+// Finds an open, trusted credential dialog that no scan has handled yet.
+HWND FindUnhandledCredentialDialog(HWND ignore) noexcept {
+    for (HWND hwnd = nullptr; (hwnd = FindWindowExW(nullptr, hwnd, kTargetDialogCls, nullptr)) != nullptr;) {
+        if (hwnd != ignore && hwnd != g_lastFailedHwnd.load() && hwnd != g_lastSucceededHwnd.load() &&
+            IsTrustedCredentialBrokerWindow(hwnd)) {
+            return hwnd;
+        }
+    }
+    return nullptr;
+}
+
+// Forget handled dialogs once they close, because Windows reuses window handles.
+void ForgetClosedDialogs() noexcept {
+    for (std::atomic<HWND>* slot : { &g_lastFailedHwnd, &g_lastSucceededHwnd }) {
+        HWND hwnd = slot->load();
+        if (hwnd && !IsWindowVisible(hwnd)) slot->store(nullptr);
+    }
 }
 
 void ForceActivateCredentialDialog(HWND targetHwnd) noexcept {
@@ -377,7 +499,7 @@ bool IsForegroundRelatedToBroker(HWND targetHwnd, DWORD brokerPid, HWND ownerHwn
     return (fgPid != 0 && fgPid == brokerPid);
 }
 
-bool InjectPinToVerifiedBroker(HWND targetHwnd, const wchar_t* pin, size_t len) noexcept {
+bool InjectPinToVerifiedBroker(UiaSession& uia, HWND targetHwnd, const wchar_t* pin, size_t len) {
     if (!pin || len == 0 || !IsTrustedCredentialBrokerWindow(targetHwnd)) {
         return false;
     }
@@ -389,7 +511,7 @@ bool InjectPinToVerifiedBroker(HWND targetHwnd, const wchar_t* pin, size_t len) 
     HWND ownerHwnd = GetWindow(targetHwnd, GW_OWNER);
     HWND rootOwnerHwnd = GetAncestor(targetHwnd, GA_ROOTOWNER);
 
-    ConsentDialogProbe probe = InspectCredentialDialogUia(targetHwnd, true);
+    ConsentDialogProbe probe = InspectCredentialDialogUia(uia, targetHwnd, true);
     if (!probe.isPinConsentDialog) {
         LogBroker("Inject aborted: dialog UIA no longer matches PIN consent");
         return false;
@@ -399,7 +521,7 @@ bool InjectPinToVerifiedBroker(HWND targetHwnd, const wchar_t* pin, size_t len) 
     if (static_cast<DWORD>(probe.uiaFocusedPid) != brokerPid || !probe.uiaFocusedIsPassword) {
         ForceActivateCredentialDialog(targetHwnd);
         Sleep(35);
-        probe = InspectCredentialDialogUia(targetHwnd, true);
+        probe = InspectCredentialDialogUia(uia, targetHwnd, true);
     }
 
     HWND fg = GetForegroundWindow();
@@ -502,24 +624,33 @@ void HandleConsentWindowWorker(HWND targetHwnd) {
         ~ScanResetGuard() {
             g_lastScanEndTick = GetTickCount64();
             g_scanActive.store(false, std::memory_order_release);
+            // Window events are ignored during a scan, so look for a dialog opened meanwhile.
+            if (g_msgHwnd) PostMessageW(g_msgHwnd, WM_APP_CONSENT_RECHECK, 0, 0);
             TrimProcessMemory();
         }
     } guard;
 
     if (!FileExists(kPinVaultPath) || !FileExists(kEmbeddingsPath) || !FileExists(kProviderDllPath)) {
         LogBroker("Skipping consent prompt: vault PIN or face embeddings missing");
+        g_lastFailedHwnd = targetHwnd;
         return;
     }
 
-    // Poll UIA for up to 5000ms while XAML & NGC/TPM finish inflating the PIN PasswordBox.
+    // Poll UIA while XAML & NGC/TPM finish inflating the PIN PasswordBox.
+    UiaSession uia;
     ConsentDialogProbe probe{};
     const ULONGLONG pollStart = GetTickCount64();
-    const ULONGLONG waitDeadline = pollStart + 5000ULL;
-    while (GetTickCount64() < waitDeadline) {
+    ULONGLONG waited = 0;
+    int polls = 0;
+    bool slowPoll = false;
+    ULONGLONG pinOptionSince = 0;
+    for (;;) {
         if (g_shuttingDown.load(std::memory_order_acquire) || !IsTrustedCredentialBrokerWindow(targetHwnd)) {
             return;
         }
-        probe = InspectCredentialDialogUia(targetHwnd, false);
+        probe = InspectCredentialDialogUia(uia, targetHwnd, false);
+        ++polls;
+        waited = GetTickCount64() - pollStart;
         if (probe.isPinConsentDialog) {
             break;
         }
@@ -527,25 +658,41 @@ void HandleConsentWindowWorker(HWND targetHwnd) {
         if (probe.plainEditCount > 0) {
             LogBroker("Skipping non-PIN credential prompt (plainEdits=%d secretEdits=%d)",
                       probe.plainEditCount, probe.secretEditCount);
+            g_lastFailedHwnd = targetHwnd;
             return;
         }
-        Sleep((GetTickCount64() - pollStart < 500ULL) ? 20 : 40);
-    }
-
-    if (!probe.isPinConsentDialog) {
-        LogBroker("Dialog did not match PIN consent layout (elems=%d secret=%d plain=%d marker=%d)",
-                  probe.totalElements, probe.secretEditCount, probe.plainEditCount,
-                  probe.hasPinMarker ? 1 : 0);
-        return;
+        if (probe.hasPinOption && probe.secretEditCount == 0) {
+            const ULONGLONG now = GetTickCount64();
+            if (pinOptionSince == 0) pinOptionSince = now;
+            if (now - pinOptionSince >= kPinOptionSettleMs) break;
+        } else {
+            pinOptionSince = 0;
+        }
+        if (waited >= kFastPollMs && !slowPoll) {
+            slowPoll = true;
+            std::string layout;
+            InspectCredentialDialogUia(uia, targetHwnd, false, &layout);
+            LogBroker("No PIN box yet (elems=%d secret=%d plain=%d marker=%d) -> still watching; layout:%s",
+                      probe.totalElements, probe.secretEditCount, probe.plainEditCount,
+                      probe.hasPinMarker ? 1 : 0, layout.c_str());
+        }
+        if (slowPoll && (waited >= kSlowPollMs || FindUnhandledCredentialDialog(targetHwnd))) {
+            LogBroker("Stopped watching dialog without PIN box after %llums", waited);
+            g_lastFailedHwnd = targetHwnd;
+            return;
+        }
+        Sleep(slowPoll ? 250 : 20);
     }
 
     ProviderDllExports api{};
     if (!EnsureProviderDllLoaded(api)) {
+        g_lastFailedHwnd = targetHwnd;
         return;
     }
 
-    LogBroker("Consent PIN prompt detected (hwnd=%p) -> starting Dynamic Island & Face ID",
-              reinterpret_cast<void*>(targetHwnd));
+    LogBroker("Consent prompt detected (hwnd=%p, %s, %llums, %d polls) -> starting Dynamic Island & Face ID",
+              reinterpret_cast<void*>(targetHwnd),
+              probe.isPinConsentDialog ? "PIN box" : "other option active, PIN available", waited, polls);
 
     void* hud = api.hudStart();
 
@@ -577,7 +724,8 @@ void HandleConsentWindowWorker(HWND targetHwnd) {
 
         if (gotPin) {
             size_t pinLen = std::wcslen(pinBuf);
-            bool injected = InjectPinToVerifiedBroker(targetHwnd, pinBuf, pinLen);
+            bool injected = SwitchToPinOption(uia, targetHwnd) &&
+                            InjectPinToVerifiedBroker(uia, targetHwnd, pinBuf, pinLen);
             LogBroker("PIN auto-fill result=%d", injected ? 1 : 0);
             if (!injected) {
                 g_lastSucceededHwnd = nullptr;
@@ -586,6 +734,7 @@ void HandleConsentWindowWorker(HWND targetHwnd) {
         } else {
             LogBroker("Failed to decrypt pin.dpapi");
             g_lastSucceededHwnd = nullptr;
+            g_lastFailedHwnd = targetHwnd;
         }
         SecureZeroMemory(pinBuf, sizeof(pinBuf));
 
@@ -624,13 +773,7 @@ void CALLBACK WinEventCallback(HWINEVENTHOOK,
         return;
     }
 
-    // Clear stale tracked HWNDs once those dialogs have closed
-    if (g_lastFailedHwnd && (!IsWindow(g_lastFailedHwnd) || !IsWindowVisible(g_lastFailedHwnd))) {
-        g_lastFailedHwnd = nullptr;
-    }
-    if (g_lastSucceededHwnd && (!IsWindow(g_lastSucceededHwnd) || !IsWindowVisible(g_lastSucceededHwnd))) {
-        g_lastSucceededHwnd = nullptr;
-    }
+    ForgetClosedDialogs();
 
     if (root == g_lastSucceededHwnd) {
         return;
@@ -643,7 +786,7 @@ void CALLBACK WinEventCallback(HWINEVENTHOOK,
             return;
         }
     } else if (now - g_lastScanEndTick < 350ULL) {
-        return;
+        return;  // the post-scan recheck picks this dialog up
     }
 
     if (g_msgHwnd) {
@@ -664,6 +807,18 @@ LRESULT CALLBACK BrokerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             }
             return 0;
         }
+        case WM_APP_CONSENT_RECHECK:
+            SetTimer(hwnd, kRecheckTimerId, 400, nullptr);
+            return 0;
+        case WM_TIMER:
+            if (wParam == kRecheckTimerId) {
+                KillTimer(hwnd, kRecheckTimerId);
+                ForgetClosedDialogs();
+                if (HWND next = FindUnhandledCredentialDialog(nullptr)) {
+                    PostMessageW(hwnd, WM_APP_CONSENT_CANDIDATE, reinterpret_cast<WPARAM>(next), 0);
+                }
+            }
+            return 0;
         case WM_CLOSE:
             g_shuttingDown.store(true, std::memory_order_release);
             DestroyWindow(hwnd);
